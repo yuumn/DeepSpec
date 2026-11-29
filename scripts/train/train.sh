@@ -3,7 +3,7 @@ repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 source "${repo_root}/.venv/bin/activate"
 
 timestamp=$(date +%Y%m%d_%H%M%S)
-spec_mode=${spec_mode:-dspark}
+spec_mode=${spec_mode:-eagle3}
 model=${model:-qwen3_4b}
 
 train_data_path="${train_data_path:-${repo_root}/train_datasets/qwen3_4b_cache_tokens}"

@@ -1,11 +1,16 @@
+import math
 from typing import Optional
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from deepspec.utils.metrics import add_metric
 from .common import DSparkForwardOutput
+
+
+_L1_CHUNK_ELEMENTS = 128 * 1024**2  # Target 512 MiB per FP32 vocabulary tensor.
 
 
 def _all_reduce_loss_denominators(
@@ -57,34 +62,33 @@ def _compute_local_probabilistic_stats(
     return tau_prob_sum, pos_accept_sums
 
 
-def _compute_accept_rate_3d(
-    *,
-    outputs: DSparkForwardOutput,
-    aligned_target_logits: Optional[torch.Tensor],
-) -> Optional[torch.Tensor]:
-    if aligned_target_logits is None:
-        return None
-    draft_probs = torch.softmax(outputs.draft_logits.float(), dim=-1)
-    target_probs = torch.softmax(aligned_target_logits.float(), dim=-1)
-    accept_rate_3d = 1.0 - 0.5 * (draft_probs - target_probs).abs().sum(dim=-1)
-    return accept_rate_3d.clamp_(0.0, 1.0)
+def _l1_per_token(draft_logits: torch.Tensor, target_logits: torch.Tensor) -> torch.Tensor:
+    draft_probs = torch.softmax(draft_logits.float(), dim=-1)
+    target_probs = torch.softmax(target_logits.float(), dim=-1)
+    return (draft_probs - target_probs).abs().sum(dim=-1)
 
 
-def _compute_local_l1_term(
-    *,
-    outputs: DSparkForwardOutput,
-    aligned_target_logits: Optional[torch.Tensor],
-    loss_weight_mask: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    zero = outputs.draft_logits.new_zeros((), dtype=torch.float32)
-    if aligned_target_logits is None:
-        return zero, zero
-    draft_probs = torch.softmax(outputs.draft_logits.float(), dim=-1)
-    target_probs = torch.softmax(aligned_target_logits.float(), dim=-1)
-    l1_dist_per_token = (draft_probs - target_probs).abs().sum(dim=-1)
-    l1_loss_num = (l1_dist_per_token * loss_weight_mask).sum()
-    l1_loss_den = loss_weight_mask.sum()
-    return l1_loss_num, l1_loss_den
+def _chunked_l1_per_token(
+    draft_logits: torch.Tensor, target_logits: torch.Tensor
+) -> torch.Tensor:
+    num_chunks = math.ceil(draft_logits.numel() / _L1_CHUNK_ELEMENTS)
+    if num_chunks <= 1:
+        return _l1_per_token(draft_logits, target_logits)
+
+    # Keep each vocabulary reduction intact and recompute its probabilities in backward.
+    distances = []
+    for draft, target in zip(
+        draft_logits.chunk(num_chunks, dim=1),
+        target_logits.chunk(num_chunks, dim=1),
+    ):
+        if torch.is_grad_enabled():
+            distance = checkpoint(
+                _l1_per_token, draft, target, use_reentrant=False, preserve_rng_state=False
+            )
+        else:
+            distance = _l1_per_token(draft, target)
+        distances.append(distance)
+    return torch.cat(distances, dim=1)
 
 
 def _collect_local_terms(
@@ -113,23 +117,19 @@ def _collect_local_terms(
     ce_loss_num = (loss_per_token * flat_weights).sum()
     ce_loss_den = flat_weights.sum()
     aligned_target_logits = outputs.aligned_target_logits
-    accept_rate_3d = _compute_accept_rate_3d(
-        outputs=outputs,
-        aligned_target_logits=aligned_target_logits,
-    )
     zero = ce_loss_num.new_zeros(())
     assert l1_loss_alpha <= 0 or aligned_target_logits is not None, (
         "aligned_target_logits is required when l1_loss_alpha > 0."
     )
-    if l1_loss_alpha > 0:
-        l1_loss_num, l1_loss_den = _compute_local_l1_term(
-            outputs=outputs,
-            aligned_target_logits=aligned_target_logits,
-            loss_weight_mask=loss_weight_mask,
-        )
-    else:
-        l1_loss_num = zero
-        l1_loss_den = zero
+    accept_rate_3d = None
+    l1_loss_num = l1_loss_den = zero
+    if aligned_target_logits is not None:
+        with torch.set_grad_enabled(torch.is_grad_enabled() and l1_loss_alpha > 0):
+            distance = _chunked_l1_per_token(draft_logits, aligned_target_logits)
+        accept_rate_3d = (1.0 - 0.5 * distance.detach()).clamp_(0.0, 1.0)
+        if l1_loss_alpha > 0:
+            l1_loss_num = (distance * loss_weight_mask).sum()
+            l1_loss_den = loss_weight_mask.sum()
 
     with torch.no_grad():
         pos_total_counts = eval_mask.to(torch.float32).sum(dim=(0, 1))
@@ -153,10 +153,9 @@ def _collect_local_terms(
         assert accept_rate_3d is not None, (
             "aligned_target_logits is required when confidence head is enabled."
         )
-        confidence_targets = accept_rate_3d.detach()
         confidence_errors = F.binary_cross_entropy_with_logits(
             outputs.confidence_pred.float(),
-            confidence_targets,
+            accept_rate_3d,
             reduction="none",
         ) * loss_weight_mask
         confidence_loss_num = confidence_errors.sum()
