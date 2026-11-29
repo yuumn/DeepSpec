@@ -1,5 +1,6 @@
 import contextlib
 import threading
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -16,9 +17,12 @@ except ModuleNotFoundError:
 
 
 class SuspendController:
-    def __init__(self, device, poll_interval_seconds: float = 1.0):
+    def __init__(
+        self, device, poll_interval_seconds: float = 1.0, *, request_file: Path | None = None
+    ):
         self.device = device
         self.poll_interval_seconds = float(poll_interval_seconds)
+        self.request_file = request_file
         self._requested = threading.Event()
         self._stop_requested = threading.Event()
         self._monitor_thread = None
@@ -35,6 +39,8 @@ class SuspendController:
 
     @contextlib.contextmanager
     def monitoring(self):
+        if self.request_file is not None:
+            print_on_global_main(f"Local suspend request file = {self.request_file}")
         if not HAS_HFAI:
             yield self
             return
@@ -56,16 +62,18 @@ class SuspendController:
                 self._monitor_thread = None
 
     def requested(self) -> bool:
-        if not HAS_HFAI:
+        if not HAS_HFAI and self.request_file is None:
             return False
 
-        dist.barrier()
         if is_global_main_process():
-            self._suspend_flag[0] = 1 if self._requested.is_set() else 0
+            local_request = self.request_file is not None and self.request_file.is_file()
+            self._suspend_flag[0] = int(local_request or self._requested.is_set())
         dist.broadcast(self._suspend_flag, src=0)
         return bool(self._suspend_flag.item())
 
     def go_suspend(self):
-        if not HAS_HFAI:
-            raise RuntimeError("hfai is not available; cannot suspend the job.")
-        hfai.client.go_suspend()
+        # Rank 0 acknowledges the local request only after every rank saved its state.
+        if self.request_file is not None and self.request_file.is_file():
+            self.request_file.unlink(missing_ok=True)
+        if self._requested.is_set():
+            hfai.client.go_suspend()

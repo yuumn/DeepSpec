@@ -173,7 +173,10 @@ class BaseTrainer:
         self.resume_checkpoint_dir = discover_latest_checkpoint(
             self.checkpoint_dir_root
         )
-        self.suspend_controller = SuspendController(device=self.device)
+        self.suspend_controller = SuspendController(
+            device=self.device,
+            request_file=Path(self.checkpoint_dir_root) / "SUSPEND_REQUEST",
+        )
         self.next_micro_step = 0
 
         if is_global_main_process(): ensure_dir(self.checkpoint_dir_root)
@@ -384,9 +387,10 @@ class BaseTrainer:
         dist.barrier()
         return checkpoint_dir
 
-    def _save_and_suspend(self):
-        print_on_global_main("Saving checkpoint before suspending...")
-        save_checkpoint(**self._checkpoint_kwargs())
+    def _save_and_suspend(self, *, checkpoint_saved: bool):
+        if not checkpoint_saved:
+            print_on_global_main("Saving checkpoint before suspending...")
+            save_checkpoint(**self._checkpoint_kwargs())
         dist.barrier()
         if is_global_main_process():
             print_on_global_main("Going to suspend...")
@@ -441,17 +445,18 @@ class BaseTrainer:
                     grad_norm=grad_norm.item(),
                 )
 
-                if (
-                    self.global_step % int(self.args.logging.checkpointing_steps) == 0
-                    or self.global_step % int(self.steps_per_epoch) == 0
-                ):
+                step = self.global_step
+                should_checkpoint = (
+                    step == self.max_train_steps
+                    or step % int(self.args.logging.checkpointing_steps) == 0
+                    or step % self.steps_per_epoch == 0
+                )
+                if should_checkpoint:
                     self.save_and_eval_checkpoint()
 
                 if self.suspend_controller.requested():
-                    self._save_and_suspend()
+                    self._save_and_suspend(checkpoint_saved=should_checkpoint)
                     return
-
-        self.save_and_eval_checkpoint()
 
     def clean_up(self):
         training_logger.close()
