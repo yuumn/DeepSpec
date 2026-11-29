@@ -1,7 +1,9 @@
 import os
 import random
+import re
 import shutil
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -180,9 +182,24 @@ def save_checkpoint(
             checkpoint_dir,
             os.path.join(checkpoint_dir_root, "step_latest"),
         )
+        _prune_old_checkpoint_pt_files(checkpoint_dir_root)
         print_on_global_main(f"Saved checkpoint to {checkpoint_dir}")
     dist.barrier()
     return checkpoint_dir
+
+
+def _prune_old_checkpoint_pt_files(checkpoint_dir_root: str) -> None:
+    checkpoints = []
+    for directory in Path(checkpoint_dir_root).iterdir():
+        match = re.fullmatch(r"step_([0-9]+)", directory.name)
+        if match and not directory.is_symlink() and directory.is_dir():
+            checkpoints.append((int(match[1]), directory))
+
+    checkpoints.sort()
+    for _, directory in checkpoints[:-3]:
+        for path in directory.rglob("*.pt"):
+            if path.is_file():
+                path.unlink(missing_ok=True)
 
 
 def _rank_training_state_path(checkpoint_dir: str, global_rank: int) -> str:
