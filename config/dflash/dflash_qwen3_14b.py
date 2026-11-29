@@ -1,5 +1,3 @@
-import os
-
 from deepspec.trainer import Qwen3DSparkTrainer
 from deepspec.utils.constant import BASE_CKPT_DIR, BASE_TB_DIR, QWEN_3_14B
 
@@ -49,7 +47,7 @@ logging = dict(
 )
 
 data = dict(
-    target_cache_path=None,
+    train_data_path=None,
     chat_template="qwen",
     max_length=4096,
     num_workers=4,
@@ -58,17 +56,7 @@ data = dict(
 
 def finalize_cfg(cfg):
     logging_cfg = dict(cfg["logging"])
-    project_name = str(cfg["project_name"])
-    exp_name = str(cfg["exp_name"])
-    logging_cfg["checkpoint_dir"] = os.path.join(
-        BASE_CKPT_DIR,
-        project_name,
-        exp_name,
-    )
-    logging_cfg["tensorboard_dir"] = os.path.join(
-        BASE_TB_DIR,
-        project_name,
-        exp_name,
-    )
+    logging_cfg["checkpoint_dir"] = BASE_CKPT_DIR
+    logging_cfg["tensorboard_dir"] = BASE_TB_DIR
     cfg["logging"] = logging_cfg
     return cfg

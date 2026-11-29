@@ -821,13 +821,20 @@ def _pad_hidden_batch(features: List[Dict], key: str):
     return out
 
 
+def collate_token_batch(features):
+    return {
+        key: _pad_1d_batch(features, key)
+        for key in ("input_ids", "attention_mask", "loss_mask")
+    }
+
+
 class ConversationCollator:
     def __init__(
         self,
         tokenizer,
         chat_template,
         max_length,
-        min_loss_tokens: int,
+        min_loss_tokens: int = 14,
     ):
         self.tokenizer = tokenizer
         self.chat_template = chat_template
@@ -845,15 +852,15 @@ class ConversationCollator:
             return None
         return processed
 
+    def valid_samples(self, features):
+        return torch.tensor([self._process_feature(item) is not None for item in features])
+
     def __call__(self, features: List[Dict]):
         features = [self._process_feature(item) for item in features]
         features = [item for item in features if item is not None]
         if not features:
             return None
-        batch = {}
-        for key in ("input_ids", "attention_mask", "loss_mask"):
-            batch[key] = _pad_1d_batch(features, key)
-        return batch
+        return collate_token_batch(features)
 
 
 class CacheCollator:

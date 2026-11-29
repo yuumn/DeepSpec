@@ -1,40 +1,20 @@
 #!/usr/bin/env bash
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+source "${repo_root}/.venv/bin/activate"
 
-# Local launch mirrors the repo's node launcher, not standard
-# torchrun semantics. train.py spawns one worker per visible GPU by itself.
-# init_dist defaults to single-node local run when MASTER_ADDR/MASTER_PORT and
-# RANK/WORLD_SIZE are unset. Total GPU workers come from CUDA_VISIBLE_DEVICES.
+timestamp=$(date +%Y%m%d_%H%M%S)
+spec_mode=${spec_mode:-dspark}
+model=${model:-qwen3_4b}
 
-# Available public configs:
-## dflash
-#   config/dflash/dflash_gemma4_12b.py
-#   config/dflash/dflash_qwen3_4b.py
-#   config/dflash/dflash_qwen3_8b.py
-#   config/dflash/dflash_qwen3_14b.py
-## dspark
-#   config/dspark/dspark_gemma4_12b.py
-#   config/dspark/dspark_qwen3_4b.py
-#   config/dspark/dspark_qwen3_8b.py
-#   config/dspark/dspark_qwen3_14b.py
-## eagle3
-#   config/eagle3/eagle3_gemma4_12b.py
-#   config/eagle3/eagle3_qwen3_4b.py
-#   config/eagle3/eagle3_qwen3_8b.py
-#   config/eagle3/eagle3_qwen3_14b.py
+train_data_path="${train_data_path:-${repo_root}/train_datasets/qwen3_4b_cache_tokens}"
 
-target_cache_dir=${target_cache_dir:-${HOME}/.cache/deepspec/qwen3_4b_target_cache}
+export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-4,5,6,7}
+export CHECKPOINTS_DIR=${CHECKPOINTS_DIR:-/home/yeh/workspace/icml/nfs_mnt/DeepSpec_checkpoints/${spec_mode}_${model}_${timestamp}}
+mkdir -p ${CHECKPOINTS_DIR}
 
-# --opts overrides any config field by dotted key path: --opts "<key.path>=<value>".
-# Values are parsed as Python scalars (int/float/bool/str). Repeat the flag to set
-# multiple fields, e.g.:
-#   --opts "data.target_cache_path=${target_cache_dir}" \
-#   --opts "train.lr=3e-4" \
-#   --opts "train.local_batch_size=2"
-#
-# local_batch_size is the per-GPU micro-batch size. Raise it to better utilize GPUs
-# with more memory (e.g. 4 or 8 on 80GB cards), or keep it at 1 if you hit OOM.
-# Override it without editing the config via:
-#   --opts "train.local_batch_size=4"
-CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python train.py \
-    --config config/dspark/dspark_qwen3_4b.py \
-    --opts "data.target_cache_path=${target_cache_dir}"
+python ${repo_root}/train.py \
+    --config "${repo_root}/config/${spec_mode}/${spec_mode}_${model}.py" \
+    --opts "train.local_batch_size=1" \
+    --opts "data.train_data_path=${train_data_path}" \
+    "$@" \
+    2>&1 | tee -a ${CHECKPOINTS_DIR}/train.log

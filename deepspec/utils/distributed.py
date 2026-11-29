@@ -17,6 +17,7 @@ def init_dist(local_rank: int, timeout_minutes: int = 60):
     rank = node_rank * local_world_size + local_rank
     world_size = node_world_size * local_world_size
     init_method = f"tcp://{master_addr}:{master_port}"
+    os.environ["LOCAL_RANK"] = str(local_rank)  # Transformers TP uses the process-local CUDA index.
     torch.cuda.set_device(local_rank)
     device = torch.device("cuda", local_rank)
 

@@ -1,23 +1,29 @@
 from contextlib import nullcontext
 import math
 import os
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp import MixedPrecision, ShardingStrategy
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
-from deepspec.data import CacheDataset, validate_train_cache
+from deepspec.data import ConversationCollator
 from deepspec.data.cuda_prefetcher import CUDAPrefetcher
+from deepspec.data.jsonl_dataset import JsonLineDataset
+from deepspec.data.online_target import add_online_targets
+from deepspec.data.target_cache_dataset import collate_token_batch
+from deepspec.data.token_cache_dataset import TokenCacheDataset
 from deepspec.utils import (
     BF16Optimizer,
     StatelessResumableDistributedSampler,
     ensure_dir,
     init_dist,
     is_global_main_process,
+    main_process_first,
     print_on_global_main,
     print_on_local_main,
 )
@@ -153,9 +159,13 @@ def _launch_eval(
         print("You can use this function to launch your auto eval script!")
 
 class BaseTrainer:
-    data_collator_cls = None
-
     def __init__(self, local_rank, args):
+        if args.data.train_data_path is None:
+            raise ValueError("Set data.train_data_path to a training JSONL or token cache.")
+        data_path = Path(args.data.train_data_path)
+        if data_path.is_dir():
+            data_path = data_path / "cache_tokens.parquet"
+        self.token_cache_path = data_path if data_path.suffix.lower() == ".parquet" else None
         self.args = args
         self.device, self.global_rank, self.world_size = init_dist(local_rank)
         self.precision_dtype = _PRECISION_DTYPES[self.args.train.precision]
@@ -172,7 +182,7 @@ class BaseTrainer:
             tensorboard_dir=self.args.logging.tensorboard_dir,
         )
 
-        self.draft_model, self.tokenizer = self.build_models()
+        self.draft_model, self.tokenizer, self.target_model = self.build_models()
         if self.resume_checkpoint_dir is not None:
             self.draft_model = load_resume_draft_model(
                 resume_checkpoint_dir=self.resume_checkpoint_dir,
@@ -187,12 +197,7 @@ class BaseTrainer:
             self.model = torch.compile(self.model, dynamic=True)
         self.model = self._wrap_with_fsdp(self.model)
 
-        self.train_dataset = CacheDataset(cache_dir=self.args.data.target_cache_path)
-        validate_train_cache(
-            train_dataset=self.train_dataset,
-            draft_model=self.draft_model,
-            target_model_name_or_path=self.args.model.target_model_name_or_path,
-        )
+        self.train_dataset = self._build_train_dataset()
 
         (
             self.gradient_accumulation_steps,
@@ -251,9 +256,9 @@ class BaseTrainer:
     def build_models(self):
         model_args = self.args.model
 
-        tokenizer = AutoTokenizer.from_pretrained(
-            model_args.target_model_name_or_path,
-        )
+        tokenizer = None
+        if self.token_cache_path is None:
+            tokenizer = AutoTokenizer.from_pretrained(model_args.target_model_name_or_path)
         target_config = AutoConfig.from_pretrained(
             model_args.target_model_name_or_path,
         )
@@ -264,12 +269,15 @@ class BaseTrainer:
         )
         draft_model = draft_model.to(device=self.device, dtype=self.precision_dtype)
 
-        # Training only uses the target checkpoint to initialize frozen draft
-        # embeddings and lm_head weights.
+        load_kwargs = {"device_map": self.device}
+        if self.world_size > 1:
+            load_kwargs = {"tp_plan": "auto", "tp_size": self.world_size}
         target_model = AutoModelForCausalLM.from_pretrained(
             model_args.target_model_name_or_path,
-            dtype=self.precision_dtype,
-        ).to(device="cpu").eval()
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+            **load_kwargs,
+        ).eval().requires_grad_(False)
         target_embed_tokens = target_model.get_input_embeddings()
         target_lm_head = target_model.get_output_embeddings()
         assert (target_lm_head is not None) and (target_embed_tokens is not None)
@@ -278,8 +286,7 @@ class BaseTrainer:
             lm_head=target_lm_head,
             freeze=True,
         )
-        del target_model
-        return draft_model, tokenizer
+        return draft_model, tokenizer, target_model.base_model
 
     def _build_draft_model(self, *, target_config, model_args):
         raise NotImplementedError
@@ -291,6 +298,40 @@ class BaseTrainer:
             world_size=self.world_size,
         )
         return FSDP(model, **fsdp_kwargs)
+
+    def _build_train_dataset(self):
+        if self.token_cache_path is not None:
+            print_on_global_main(f"Loading cached training tokens from {self.token_cache_path}")
+            self.collator = collate_token_batch
+            return TokenCacheDataset(self.token_cache_path)
+
+        self.collator = ConversationCollator(
+            tokenizer=self.tokenizer,
+            chat_template=self.args.data.chat_template,
+            max_length=self.args.data.max_length,
+        )
+        with main_process_first():
+            dataset = JsonLineDataset(data_paths=[self.args.data.train_data_path])
+        # Index eligible examples before sampling. Filtering a local batch later
+        # could leave one TP rank empty and change the checkpoint sample offset.
+        start = len(dataset) * self.global_rank // self.world_size
+        end = len(dataset) * (self.global_rank + 1) // self.world_size
+        valid = torch.zeros(len(dataset), dtype=torch.uint8)
+        print_on_global_main("Checking JSONL samples for supervised tokens...")
+        for flags in DataLoader(
+            dataset,
+            sampler=range(start, end),
+            batch_size=64,
+            num_workers=int(self.args.data.num_workers),
+            collate_fn=self.collator.valid_samples,
+        ):
+            valid[start : start + len(flags)] = flags
+            start += len(flags)
+        if self.world_size > 1:
+            valid = valid.to(self.device)
+            dist.all_reduce(valid, op=dist.ReduceOp.MAX)
+        dataset.close()
+        return Subset(dataset, valid.nonzero().flatten().tolist())
 
     def _build_train_dataloader(self, start_offset_samples=0, num_samples=None):
         sampler = StatelessResumableDistributedSampler(
@@ -305,12 +346,12 @@ class BaseTrainer:
             self.train_dataset,
             batch_size=int(self.args.train.local_batch_size),
             sampler=sampler,
-            collate_fn=self.data_collator_cls(),
+            collate_fn=self.collator,
             num_workers=int(self.args.data.num_workers),
             pin_memory=True,
             drop_last=True,
-            persistent_workers=True,
-            prefetch_factor=4,
+            persistent_workers=self.args.data.num_workers > 0,
+            prefetch_factor=4 if self.args.data.num_workers > 0 else None,
         )
 
     def run_batch(self, batch):
@@ -371,6 +412,9 @@ class BaseTrainer:
 
         with self.suspend_controller.monitoring():
             for batch in prefetcher:
+                batch = add_online_targets(
+                    batch, self.target_model, self.draft_model.target_layer_ids
+                )
                 should_sync = (
                     (self.next_micro_step + 1) % self.gradient_accumulation_steps == 0
                 )
