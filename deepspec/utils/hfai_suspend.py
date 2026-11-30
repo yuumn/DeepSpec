@@ -75,5 +75,6 @@ class SuspendController:
         # Rank 0 acknowledges the local request only after every rank saved its state.
         if self.request_file is not None and self.request_file.is_file():
             self.request_file.unlink(missing_ok=True)
+            print_on_global_main(f"Cleared local suspend request {self.request_file}")
         if self._requested.is_set():
             hfai.client.go_suspend()
