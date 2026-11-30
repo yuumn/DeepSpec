@@ -9,7 +9,7 @@ model=${model:-qwen3_4b}
 train_data_path="${train_data_path:-${repo_root}/train_datasets/${model}_cache_tokens}"
 
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-4,5,6,7}
-export CHECKPOINTS_DIR=${CHECKPOINTS_DIR:-/home/yeh/workspace/icml/nfs_mnt/DeepSpec_checkpoints/${spec_mode}_${model}_${timestamp}}
+export CHECKPOINTS_DIR=${CHECKPOINTS_DIR:-/home/yeh/workspace/icml/checkpoints/DeepSpec_checkpoints/${spec_mode}_${model}_${timestamp}}
 mkdir -p ${CHECKPOINTS_DIR}
 
 python ${repo_root}/train.py \

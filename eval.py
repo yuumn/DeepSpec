@@ -3,6 +3,7 @@ import argparse
 import json
 import torch
 from transformers import AutoConfig
+from deepspec.eval.base_evaluator import DEFAULT_DATASET_ROOT
 from deepspec.eval.dspark import Gemma4DSparkEvaluator, Qwen3DSparkEvaluator
 from deepspec.eval.eagle3 import Gemma4Eagle3Evaluator, Qwen3Eagle3Evaluator
 from deepspec.utils import CustomJSONEncoder
@@ -34,6 +35,19 @@ def parse_args():
     parser.add_argument("--max-new-tokens", type=int, default=2048)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument(
+        "--datasets", nargs="+",
+        choices=sorted(path.stem for path in DEFAULT_DATASET_ROOT.glob("*.jsonl")),
+        help="Evaluate these datasets in order (default: the standard benchmark suite).",
+    )
+    parser.add_argument(
+        "--save-excel", action="store_true",
+        help="Save each dataset's prompts, generated tokens and draft attempts to an XLSX file.",
+    )
+    parser.add_argument(
+        "--excel-dir", default="/home/yeh/workspace/icml/eval_logs/excel",
+        help="Output directory used with --save-excel (default: %(default)s).",
+    )
+    parser.add_argument(
         "--confidence-threshold",
         type=float,
         default=0.0,
@@ -43,7 +57,11 @@ def parse_args():
     parser.add_argument("--step", type=int, default=None,help=("step for tensorboard logging"),)
     parser.add_argument("--seed", type=int, default=980406)
     args = parser.parse_args()
-    args.tasks = list(TASKS)
+    limits = dict(TASKS)
+    args.tasks = (
+        [(name, limits.get(name)) for name in dict.fromkeys(args.datasets)]
+        if args.datasets else list(TASKS)
+    )
     return args
 
 

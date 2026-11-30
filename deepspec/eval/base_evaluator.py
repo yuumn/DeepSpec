@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -13,6 +13,7 @@ import torch.distributed as dist
 from transformers import DynamicCache
 
 from deepspec.data.parser import encode_chat_messages
+from deepspec.eval.excel_output import DraftRound, save_dataset_workbook
 from deepspec.utils.sampling import (
     gather_token_probs,
     logits_to_probs,
@@ -25,12 +26,14 @@ from deepspec.utils import (
 )
 
 
-DEFAULT_DATASET_ROOT = "./eval_datasets"
+DEFAULT_DATASET_ROOT = Path("eval_datasets")
+if not DEFAULT_DATASET_ROOT.is_dir():
+    DEFAULT_DATASET_ROOT = Path(__file__).resolve().parents[2] / "eval_datasets"
 
 
 def load_and_process_dataset(
     data_name: str,
-    dataset_root: str = DEFAULT_DATASET_ROOT,
+    dataset_root: str | Path = DEFAULT_DATASET_ROOT,
 ):
     dataset_path = Path(dataset_root) / f"{data_name}.jsonl"
     assert dataset_path.exists()
@@ -169,6 +172,8 @@ class DraftProposal:
     draft_token_count: int
     verify_input_ids: torch.Tensor
     draft_probs: torch.Tensor | None
+    # Block models may sample more positions than their confidence gate submits.
+    sampled_token_ids: torch.Tensor | None = field(default=None, kw_only=True)
 
 
 @dataclass
@@ -317,6 +322,7 @@ def generate_decoding_sample(
     propose: Callable[..., DraftProposal],
     update: Callable[[Any, VerificationResult], None],
     post_verify: Callable[[DraftProposal, VerificationResult], None] | None = None,
+    record_drafts: bool = False,
 ) -> SimpleNamespace:
     """Speculative-decoding loop.
 
@@ -360,6 +366,7 @@ def generate_decoding_sample(
     acceptance_lengths: list[int] = []
     proposal_lengths: list[int] = []
     accepted_draft_lengths: list[int] = []
+    draft_rounds = [] if record_drafts else None
 
     initial_token = output_ids[:, num_input_tokens : num_input_tokens + 1]
     if has_stop_token(initial_token, stop_token_ids):
@@ -373,6 +380,7 @@ def generate_decoding_sample(
             proposal_lengths=proposal_lengths,
             accepted_draft_lengths=accepted_draft_lengths,
             verify_count=0,
+            draft_rounds=draft_rounds,
         )
 
     context = init_context(
@@ -403,6 +411,19 @@ def generate_decoding_sample(
         )
         if post_verify is not None:
             post_verify(proposal, verification)
+
+        if draft_rounds is not None:
+            sampled_ids = proposal.sampled_token_ids
+            if sampled_ids is None:
+                sampled_ids = proposal.verify_input_ids[:, 1:]
+            draft_rounds.append(
+                DraftRound(
+                    first_output_index=start + 1 - num_input_tokens,
+                    token_ids=sampled_ids[0].tolist(),
+                    submitted=proposal.draft_token_count,
+                    accepted=verification.accepted_draft_tokens,
+                )
+            )
 
         proposal_lengths.append(int(verification.effective_proposal_length))
         accepted_draft_tokens = int(verification.accepted_draft_tokens)
@@ -438,6 +459,7 @@ def generate_decoding_sample(
         proposal_lengths=proposal_lengths,
         accepted_draft_lengths=accepted_draft_lengths,
         verify_count=len(proposal_lengths),
+        draft_rounds=draft_rounds,
     )
 
 
@@ -447,6 +469,7 @@ class BaseEvaluator:
         self.args = args
         self.device, self.global_rank, self.world_size = init_dist(local_rank)
         self.tasks = args.tasks
+        self.save_excel = getattr(args, "save_excel", False)
 
         self.target_model, self.draft_model, self.tokenizer = self.build_models()
         self.metrics_rows: list[dict[str, object]] = []
@@ -545,6 +568,17 @@ class BaseEvaluator:
                 )
             )
 
+        if self.save_excel:
+            save_dataset_workbook(
+                args=self.args,
+                dataset_name=dataset_name,
+                dataset=dataset,
+                responses=responses,
+                tokenizer=self.tokenizer,
+                device=self.device,
+            )
+            for response in responses:
+                response.draft_rounds = None
         return responses
 
     def allreduce_response_metrics(

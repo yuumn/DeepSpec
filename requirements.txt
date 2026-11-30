@@ -13,6 +13,7 @@ typing_extensions==4.15.0
 sentencepiece==0.2.1
 safetensors==0.7.0
 prettytable==3.17.0
+XlsxWriter==3.2.5
 
 # Data preparation dependencies.
 datasets==4.8.5

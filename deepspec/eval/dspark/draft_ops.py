@@ -45,11 +45,14 @@ def forward_dspark_draft_block(
     return block_hidden
 
 
-def _empty_dspark_proposal(draft_input_ids: torch.Tensor) -> DSparkDraftProposal:
+def _empty_dspark_proposal(
+    draft_input_ids: torch.Tensor, sampled_tokens: torch.Tensor
+) -> DSparkDraftProposal:
     return DSparkDraftProposal(
         draft_token_count=0,
         verify_input_ids=draft_input_ids[:, :1],
         draft_probs=None,
+        sampled_token_ids=sampled_tokens,
         confidence_logits=None,
     )
 
@@ -123,7 +126,7 @@ def build_dspark_proposal(
             block_size=block_size,
         )
         if confidence_logits is None:
-            return _empty_dspark_proposal(draft_input_ids)
+            return _empty_dspark_proposal(draft_input_ids, sampled_tokens)
         proposal_draft_tokens = _confident_prefix_length(
             confidence_logits,
             block_size=block_size,
@@ -131,7 +134,7 @@ def build_dspark_proposal(
         )
 
     if proposal_draft_tokens == 0:
-        return _empty_dspark_proposal(draft_input_ids)
+        return _empty_dspark_proposal(draft_input_ids, sampled_tokens)
 
     verify_input_ids = torch.cat(
         [draft_input_ids[:, :1], sampled_tokens[:, :proposal_draft_tokens]],
@@ -145,6 +148,7 @@ def build_dspark_proposal(
         draft_token_count=proposal_draft_tokens,
         verify_input_ids=verify_input_ids,
         draft_probs=draft_probs,
+        sampled_token_ids=sampled_tokens,
         confidence_logits=(
             confidence_logits[:, :proposal_draft_tokens]
             if confidence_logits is not None

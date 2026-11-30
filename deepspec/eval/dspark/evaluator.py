@@ -176,6 +176,7 @@ class Qwen3DSparkEvaluator(BaseEvaluator):
             propose=self._propose,
             update=self._update,
             post_verify=self._post_verify,
+            record_drafts=self.save_excel,
         )
 
     def evaluate(self) -> None:
