@@ -9,10 +9,10 @@ from deepspec.utils import (
     parse_opts_to_config,
     seed_all,
     get_git_sha,
+    training_logger,
 )
 
 os.environ['USE_TORCH']='true'
-os.environ['WANDB_DISABLED']='true'
 os.environ['TOKENIZERS_PARALLELISM']='false'
 torch.set_float32_matmul_precision("high")
 
@@ -33,8 +33,12 @@ def main(local_rank):
     seed_all(int(args.seed))
     if local_rank == 0:
         print(json.dumps(args, indent=4, cls=CustomJSONEncoder), flush=True)
-    trainer = args.train.trainer_cls(local_rank, args)
-    trainer.train()
+    try:
+        trainer = args.train.trainer_cls(local_rank, args)
+        trainer.train()
+    except BaseException:
+        training_logger.close(exit_code=1)
+        raise
     trainer.clean_up()
 
 

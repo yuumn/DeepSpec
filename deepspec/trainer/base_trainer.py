@@ -183,6 +183,8 @@ class BaseTrainer:
         training_logger.init(
             logging_steps=int(self.args.logging.logging_steps),
             tensorboard_dir=self.args.logging.tensorboard_dir,
+            wandb_project=getattr(self.args, "project_name", "deepspec"),
+            wandb_name=getattr(self.args, "exp_name", None),
         )
 
         self.draft_model, self.tokenizer, self.target_model = self.build_models()

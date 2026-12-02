@@ -4,6 +4,7 @@ __pycache__
 .ipynb_checkpoints/
 train_datasets/
 logs/
+wandb/
 *.png
 *.egg-info/
 build/
