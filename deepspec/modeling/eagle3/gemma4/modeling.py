@@ -25,6 +25,7 @@ from deepspec.modeling.eagle3.common import (
     create_eagle3_attention_mask,
     eagle3_prepare_position_ids,
     prepare_4d_causal_attention_mask,
+    validate_eagle31_config,
 )
 from deepspec.utils.sampling import sample_tokens
 
@@ -265,6 +266,7 @@ class Gemma4Eagle3Model(Gemma4PreTrainedModel):
 
     def __init__(self, config) -> None:
         super().__init__(config)
+        validate_eagle31_config(config)
         self.config = config
         required_fields = (
             "target_layer_ids",
@@ -290,6 +292,12 @@ class Gemma4Eagle3Model(Gemma4PreTrainedModel):
             config.hidden_size,
             bias=False,
         )
+        self.fc_norm = None
+        if getattr(config, "fc_norm", False):
+            self.fc_norm = nn.ModuleList(
+                Gemma4RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+                for _ in self.target_layer_ids
+            )
         self.layers = nn.ModuleList(
             [
                 Gemma4Eagle3DecoderLayer(config, layer_idx)
@@ -297,6 +305,7 @@ class Gemma4Eagle3Model(Gemma4PreTrainedModel):
             ]
         )
         self.norm = Gemma4RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.norm_output = getattr(config, "norm_output", False)
         self.rotary_emb = Gemma4TextRotaryEmbedding(
             config,
             layer_type="full_attention",
@@ -327,6 +336,11 @@ class Gemma4Eagle3Model(Gemma4PreTrainedModel):
         assert hidden_states.size(-1) == (
             len(self.target_layer_ids) * self.config.hidden_size
         )
+        if self.fc_norm is not None:
+            chunks = hidden_states.split(self.config.hidden_size, dim=-1)
+            hidden_states = torch.cat(
+                [norm(chunk) for norm, chunk in zip(self.fc_norm, chunks)], dim=-1
+            )
         return self.fc(hidden_states)
 
     def _softcap_logits(self, logits: torch.Tensor) -> torch.Tensor:
@@ -340,7 +354,9 @@ class Gemma4Eagle3Model(Gemma4PreTrainedModel):
         return torch.tanh(logits / softcap) * softcap
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self._softcap_logits(self.lm_head(self.norm(hidden_states)))
+        if not self.norm_output:
+            hidden_states = self.norm(hidden_states)
+        return self._softcap_logits(self.lm_head(hidden_states))
 
     def draft_sample(self, logits: torch.Tensor, temperature: float = 0.0) -> torch.Tensor:
         return sample_tokens(logits, temperature=temperature)
@@ -472,6 +488,8 @@ class Gemma4Eagle3Model(Gemma4PreTrainedModel):
                 past_seen_tokens=past_seen_tokens,
                 **kwargs,
             )
+        if self.norm_output:
+            hidden_states = self.norm(hidden_states)
         if return_logits:
             draft_logits = self.compute_logits(hidden_states)
             target_logits = None

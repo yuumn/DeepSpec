@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Optional
 
@@ -15,6 +16,27 @@ class Eagle3ForwardOutput:
     hidden_states: torch.Tensor
     draft_logits: torch.Tensor
     target_logits: Optional[torch.Tensor] = None
+
+
+def eagle31_env_enabled() -> bool | None:
+    value = os.getenv("ENABLE_EAGLE31")
+    if value is None:
+        return None
+    value = value.strip().lower()
+    if value in {"1", "true"}:
+        return True
+    if value in {"0", "false"}:
+        return False
+    raise ValueError("ENABLE_EAGLE31 must be 1, 0, true, or false.")
+
+
+def validate_eagle31_config(config) -> None:
+    enabled = eagle31_env_enabled()
+    if enabled is not None and (
+        getattr(config, "fc_norm", False) != enabled
+        or getattr(config, "norm_output", False) != enabled
+    ):
+        raise ValueError("ENABLE_EAGLE31 does not match the draft checkpoint configuration.")
 
 
 def validate_eagle3_target_layer_ids(layer_ids, num_target_layers: int):

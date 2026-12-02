@@ -1,6 +1,9 @@
 import copy
 
-from deepspec.modeling.eagle3.common import validate_eagle3_target_layer_ids
+from deepspec.modeling.eagle3.common import (
+    eagle31_env_enabled,
+    validate_eagle3_target_layer_ids,
+)
 
 
 TRAIN_ATTN_IMPLEMENTATION = "flex_attention"
@@ -31,6 +34,7 @@ def build_draft_config(*, target_config, model_args):
     draft_config.layer_types = ["full_attention"] * draft_num_hidden_layers
     draft_config.target_model_name_or_path = str(model_args.target_model_name_or_path)
     draft_config.target_layer_ids = target_layer_ids
+    draft_config.fc_norm = draft_config.norm_output = bool(eagle31_env_enabled())
     draft_config.ttt_length = ttt_length
     draft_config.step_loss_decay = step_loss_decay
     draft_config.draft_num_hidden_layers = draft_num_hidden_layers
