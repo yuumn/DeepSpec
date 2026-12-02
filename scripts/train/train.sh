@@ -18,6 +18,6 @@ python ${repo_root}/train.py \
     --opts "train.local_batch_size=1" \
     --opts "train.num_train_epochs=10" \
     --opts "logging.logging_steps=1" \
-    --opts "logging.checkpointing_steps=200" \
+    --opts "logging.checkpointing_steps=500" \
     "$@" \
     2>&1 | tee -a ${CHECKPOINTS_DIR}/train.log
