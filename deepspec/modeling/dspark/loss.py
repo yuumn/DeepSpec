@@ -42,6 +42,24 @@ def _build_loss_weight_mask(
     return loss_weight_mask
 
 
+def _dpace_ce_terms(
+    token_ce: torch.Tensor, eval_mask: torch.Tensor, alpha: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sum D-PACE CE within each block and average valid anchors per sequence."""
+    if not 0.0 <= alpha <= 1.0:
+        raise ValueError(f"dpace_alpha must be in [0, 1], got {alpha}")
+    with torch.no_grad():
+        target_prob = (-token_ce.float()).exp()
+        smoothed = alpha + (1.0 - alpha) * target_prob
+        prefix = smoothed.masked_fill(~eval_mask, 1.0).cumprod(dim=-1)
+        weights = (prefix * eval_mask).flip([-1]).cumsum(dim=-1).flip([-1])
+        valid_anchors = eval_mask.any(dim=-1).sum(dim=-1)
+
+    block_loss = (token_ce * weights * eval_mask).sum(dim=-1)
+    sequence_loss = block_loss.sum(dim=-1) / valid_anchors.clamp_min(1)
+    return sequence_loss.sum(), (valid_anchors > 0).sum(dtype=torch.float32)
+
+
 def _compute_local_probabilistic_stats(
     *,
     outputs: DSparkForwardOutput,
@@ -96,6 +114,8 @@ def _collect_local_terms(
     outputs: DSparkForwardOutput,
     loss_decay_gamma: Optional[float],
     l1_loss_alpha: float,
+    loss_type: str = "dflash",
+    dpace_alpha: float = 0.5,
 ) -> tuple[dict[str, torch.Tensor], bool]:
     draft_logits = outputs.draft_logits
     target_ids = outputs.target_ids
@@ -112,10 +132,16 @@ def _collect_local_terms(
     )
     flat_logits = draft_logits.reshape(-1, vocab_size)
     flat_targets = target_ids.reshape(-1)
-    flat_weights = loss_weight_mask.reshape(-1)
-    loss_per_token = F.cross_entropy(flat_logits, flat_targets, reduction="none")
-    ce_loss_num = (loss_per_token * flat_weights).sum()
-    ce_loss_den = flat_weights.sum()
+    token_ce = F.cross_entropy(flat_logits, flat_targets, reduction="none").view_as(
+        target_ids
+    )
+    if loss_type == "dpace":
+        ce_loss_num, ce_loss_den = _dpace_ce_terms(token_ce, eval_mask, dpace_alpha)
+    elif loss_type == "dflash":
+        ce_loss_num = (token_ce * loss_weight_mask).sum()
+        ce_loss_den = loss_weight_mask.sum()
+    else:
+        raise ValueError(f"loss_type must be 'dflash' or 'dpace', got {loss_type!r}")
     aligned_target_logits = outputs.aligned_target_logits
     zero = ce_loss_num.new_zeros(())
     assert l1_loss_alpha <= 0 or aligned_target_logits is not None, (
@@ -258,11 +284,15 @@ def compute_dspark_loss(
     ce_loss_alpha: float,
     l1_loss_alpha: float,
     confidence_head_alpha: float,
+    loss_type: str = "dflash",
+    dpace_alpha: float = 0.5,
 ):
     loss_terms, has_confidence = _collect_local_terms(
         outputs=outputs,
         loss_decay_gamma=loss_decay_gamma,
         l1_loss_alpha=float(l1_loss_alpha),
+        loss_type=loss_type,
+        dpace_alpha=dpace_alpha,
     )
     world_size = dist.get_world_size()
     global_denominators = _all_reduce_loss_denominators(

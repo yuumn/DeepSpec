@@ -23,6 +23,8 @@ model = dict(
     confidence_head_with_markov=True,
 
     # loss
+    loss_type="dflash",
+    dpace_alpha=0.5,
     loss_decay_gamma=4.0,
     ce_loss_alpha=0.1,
     l1_loss_alpha=0.9,

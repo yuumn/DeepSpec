@@ -29,6 +29,8 @@ class Qwen3DSparkTrainer(BaseTrainer):
         loss = compute_dspark_loss(
             outputs=outputs,
             loss_decay_gamma=self.args.model.loss_decay_gamma,
+            loss_type=getattr(self.args.model, "loss_type", "dflash"),
+            dpace_alpha=float(getattr(self.args.model, "dpace_alpha", 0.5)),
             ce_loss_alpha=float(self.args.model.ce_loss_alpha),
             l1_loss_alpha=float(self.args.model.l1_loss_alpha),
             confidence_head_alpha=float(self.args.model.confidence_head_alpha),
