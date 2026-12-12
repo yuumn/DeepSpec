@@ -3,11 +3,14 @@ import argparse
 import json
 import torch
 from transformers import AutoConfig
+from deepspec.eval.dflash import Qwen3DFlashEvaluator, Qwen3DFlash2Evaluator
 from deepspec.eval.dspark import Gemma4DSparkEvaluator, Qwen3DSparkEvaluator
 from deepspec.eval.eagle3 import Gemma4Eagle3Evaluator, Qwen3Eagle3Evaluator
 from deepspec.utils import CustomJSONEncoder
 
 EVALUATORS = {
+    "Qwen3DFlashModel": Qwen3DFlashEvaluator,
+    "Qwen3DFlash2Model": Qwen3DFlash2Evaluator,
     "Qwen3DSparkModel": Qwen3DSparkEvaluator,
     "Gemma4DSparkModel": Gemma4DSparkEvaluator,
     "Qwen3Eagle3Model": Qwen3Eagle3Evaluator,

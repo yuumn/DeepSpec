@@ -32,6 +32,7 @@ CONFIDENCE_NUM_FINE_BINS = 1000
 class Qwen3DSparkEvaluator(BaseEvaluator):
     EVAL_ATTN_IMPLEMENTATION = "sdpa"
     draft_model_cls = Qwen3DSparkModel
+    first_prediction_slot = 0
 
     def __init__(self, local_rank: int, args):
         super().__init__(local_rank, args)
@@ -39,7 +40,7 @@ class Qwen3DSparkEvaluator(BaseEvaluator):
 
     @property
     def max_proposal_tokens(self) -> int:
-        return int(self.draft_model.block_size)
+        return int(self.draft_model.block_size) - self.first_prediction_slot
 
     def _build_confidence_head_recorder(self) -> ConfidenceHeadRecorder | None:
         if self.draft_model.confidence_head is None:
@@ -107,7 +108,7 @@ class Qwen3DSparkEvaluator(BaseEvaluator):
     ) -> DraftProposal:
         model = self.draft_model
         draft_input_ids = torch.full(
-            (output_ids.size(0), self.max_proposal_tokens),
+            (output_ids.size(0), model.block_size),
             int(model.mask_token_id),
             dtype=torch.long,
             device=output_ids.device,
@@ -120,12 +121,12 @@ class Qwen3DSparkEvaluator(BaseEvaluator):
             past_key_values_draft=context.past_key_values_draft,
             target_hidden_states=context.target_hidden_states,
             start=start,
-            block_size=self.max_proposal_tokens,
+            block_size=model.block_size,
         )
         return build_dspark_proposal(
             model=model,
             draft_input_ids=draft_input_ids,
-            block_hidden=block_hidden,
+            block_hidden=block_hidden[:, self.first_prediction_slot:],
             block_size=self.max_proposal_tokens,
             temperature=float(self.args.temperature),
             confidence_threshold=float(self.args.confidence_threshold),

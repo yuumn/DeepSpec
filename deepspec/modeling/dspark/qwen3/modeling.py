@@ -200,6 +200,7 @@ class Qwen3DSparkDecoderLayer(GradientCheckpointingLayer):
 
 class Qwen3DSparkModel(Qwen3PreTrainedModel):
     _no_split_modules = ["Qwen3DSparkDecoderLayer"]
+    decoder_layer_cls = Qwen3DSparkDecoderLayer
 
     def __init__(self, config) -> None:
         super().__init__(config)
@@ -231,7 +232,7 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
         )
         self.layers = nn.ModuleList(
             [
-                Qwen3DSparkDecoderLayer(config, layer_idx)
+                self.decoder_layer_cls(config, layer_idx)
                 for layer_idx in range(config.num_hidden_layers)
             ]
         )
