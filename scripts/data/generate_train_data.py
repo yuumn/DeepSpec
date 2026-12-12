@@ -25,7 +25,7 @@ def parse_args():
     parser.add_argument("--repetition-penalty", type=float, default=None)
     parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument("--num-samples", type=int, default=None)
-    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--is-reasoning-model", action="store_true")
     parser.add_argument("--is-gpt-oss", action="store_true")
 
@@ -144,20 +144,6 @@ def call_sglang(args, server_address, sample, max_tokens=None):
     return sample
 
 
-def count_lines(path):
-    with open(path, "r", encoding="utf-8") as handle:
-        return sum(1 for _ in handle)
-
-
-def find_resume_offset(output_path, error_path):
-    if not os.path.exists(output_path):
-        return 0, 0, 0
-
-    success_count = count_lines(output_path)
-    error_count = count_lines(error_path) if os.path.exists(error_path) else 0
-    return success_count + error_count, success_count, error_count
-
-
 def validate_server(args, server_address, probe):
     start_time = time.perf_counter()
     try:
@@ -274,27 +260,33 @@ def main():
     validate_args(args)
     print_config(args)
 
-    total_lines = count_lines(args.input_file_path)
-    error_path = args.output_file_path.replace(".jsonl", "_error.jsonl")
-    skip_lines, existing_success, existing_errors = (
-        find_resume_offset(args.output_file_path, error_path)
-        if args.resume
-        else (0, 0, 0)
-    )
-    if skip_lines >= total_lines:
+    completed_ids = set()
+    needs_newline = False
+    if args.resume and os.path.exists(args.output_file_path):
+        with open(args.output_file_path, encoding="utf-8") as handle:
+            for line in handle:
+                if (sample_id := json.loads(line).get("id")) is not None:
+                    completed_ids.add(sample_id)
+                needs_newline = not line.endswith("\n")
+
+    total_lines = skipped = 0
+    with open(args.input_file_path, encoding="utf-8") as handle:
+        for line in handle:
+            total_lines += 1
+            if completed_ids and json.loads(line).get("id") in completed_ids:
+                skipped += 1
+
+    progress = tqdm(total=total_lines, initial=skipped, desc="Processing")
+    if skipped == total_lines:
+        progress.close()
         print(f"All {total_lines} samples are already processed.")
         return
-
-    if args.resume and skip_lines > 0:
-        print(
-            "Resume mode: "
-            f"{existing_success} success, {existing_errors} errors, skip {skip_lines}"
-        )
 
     valid_servers = validate_servers(args)
     print(f"Using servers: {valid_servers}")
 
-    file_mode = "a" if args.resume and skip_lines > 0 else "w"
+    error_path = os.path.splitext(args.output_file_path)[0] + "_error.jsonl"
+    file_mode = "a" if args.resume else "w"
     stats = {
         "success": 0,
         "errors": 0,
@@ -312,20 +304,15 @@ def main():
         open(error_path, file_mode, encoding="utf-8") as error_handle,
         ThreadPoolExecutor(max_workers=args.concurrency * len(valid_servers)) as executor,
     ):
-        for _ in range(skip_lines):
-            next(input_handle, None)
-
-        progress_total = (
-            total_lines
-            if args.num_samples is None
-            else min(total_lines, skip_lines + args.num_samples)
-        )
-        progress = tqdm(total=progress_total, initial=skip_lines, desc="Processing")
+        if needs_newline:
+            output_handle.write("\n")
         for line in input_handle:
             if args.num_samples is not None and submitted_count >= args.num_samples:
                 break
 
             sample = json.loads(line)
+            if sample.get("id") in completed_ids:
+                continue
             server_address = valid_servers[next_server_index]
             next_server_index = (next_server_index + 1) % len(valid_servers)
 
