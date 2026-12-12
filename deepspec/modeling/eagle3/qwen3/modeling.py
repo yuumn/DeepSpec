@@ -22,6 +22,8 @@ from typing_extensions import Tuple, Unpack
 
 from deepspec.modeling.eagle3.common import (
     Eagle3ForwardOutput,
+    Eagle3LogitsProcessor,
+    Eagle3StepResult,
     compile_friendly_flex_attention,
     create_eagle3_attention_mask,
     eagle3_prepare_position_ids,
@@ -122,6 +124,7 @@ class Qwen3Eagle3Attention(nn.Module):
                 value=v.contiguous(),
                 block_mask=attention_mask,
                 enable_gqa=True,
+                kernel_options={"fwd_num_stages": 2},
             )
             attn_output = attn_output.transpose(1, 2).contiguous()
             attn_output = attn_output.reshape(bsz, q_len, -1)
@@ -350,8 +353,9 @@ class Qwen3Eagle3Model(Qwen3PreTrainedModel):
         target_logits_only: bool = False,
         return_logits: bool = False,
         rope_cache_step_offset: bool = False,
+        logits_processor: Eagle3LogitsProcessor | None = None,
         **kwargs,
-    ) -> torch.Tensor | Eagle3ForwardOutput:
+    ) -> torch.Tensor | Eagle3ForwardOutput | tuple[torch.Tensor, Eagle3StepResult]:
         if target_logits_only:
             assert target_last_hidden_states is not None
             with torch.no_grad():
@@ -411,6 +415,8 @@ class Qwen3Eagle3Model(Qwen3PreTrainedModel):
             )
         if self.norm_output:
             hidden_states = self.norm(hidden_states)
+        if logits_processor is not None:
+            return hidden_states, logits_processor(self.compute_logits, hidden_states)
         if return_logits:
             draft_logits = self.compute_logits(hidden_states)
             target_logits = None

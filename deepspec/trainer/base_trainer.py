@@ -302,6 +302,10 @@ class BaseTrainer:
             precision_dtype=self.precision_dtype,
             world_size=self.world_size,
         )
+        if fsdp_kwargs["sharding_strategy"] == ShardingStrategy.NO_SHARD:
+            fsdp_kwargs["ignored_states"] = [
+                parameter for parameter in model.parameters() if not parameter.requires_grad
+            ]
         return FSDP(model, **fsdp_kwargs)
 
     def _build_train_dataset(self):

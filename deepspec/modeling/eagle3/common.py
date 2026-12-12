@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 import torch._dynamo as dynamo
@@ -16,6 +16,12 @@ class Eagle3ForwardOutput:
     hidden_states: torch.Tensor
     draft_logits: torch.Tensor
     target_logits: Optional[torch.Tensor] = None
+
+
+Eagle3StepResult = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+Eagle3LogitsProcessor = Callable[
+    [Callable[[torch.Tensor], torch.Tensor], torch.Tensor], Eagle3StepResult
+]
 
 
 def eagle31_env_enabled() -> bool | None:

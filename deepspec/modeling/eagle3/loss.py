@@ -12,12 +12,19 @@ materialising the [B, T, V] fp32 log-probs tensor that the naive
 PyTorch path retains across TTT steps.
 """
 
+from typing import Callable
+
 import torch
 import triton
 import triton.language as tl
+from torch.utils.checkpoint import checkpoint
 from transformers import DynamicCache
 
+from deepspec.modeling.eagle3.common import Eagle3StepResult
 from deepspec.utils.metrics import add_metric
+
+
+_ACCEPT_RATE_TOKEN_CHUNK_SIZE = 128
 
 
 def _calculate_settings(n: int):
@@ -104,22 +111,33 @@ def _build_padded_next_token_target_probs(
 
 
 @torch.no_grad()
-def _log_eagle3_step_metrics(
+def _compute_eagle3_step_masks(
     *,
-    step_idx: int,
     draft_logits: torch.Tensor,
     target_probs: torch.Tensor,
     position_mask: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     valid_mask = position_mask.squeeze(-1) > 0
     correct_mask = (draft_logits.argmax(-1) == target_probs.argmax(-1)) & valid_mask
-    draft_probs = torch.softmax(draft_logits.float(), dim=-1)
-    accept_rate_mask = 1.0 - 0.5 * (
-        draft_probs - target_probs.float()
-    ).abs().sum(dim=-1)
-    accept_rate_mask = accept_rate_mask.clamp_(0.0, 1.0)
-    accept_rate_mask = accept_rate_mask * valid_mask.to(torch.float32)
+    distance = torch.empty_like(valid_mask, dtype=torch.float32)
+    for start in range(0, draft_logits.size(1), _ACCEPT_RATE_TOKEN_CHUNK_SIZE):
+        stop = start + _ACCEPT_RATE_TOKEN_CHUNK_SIZE
+        draft = draft_logits[:, start:stop]
+        target = target_probs[:, start:stop]
+        distance[:, start:stop] = (
+            torch.softmax(draft.float(), dim=-1).sub_(target.float()).abs_().sum(dim=-1)
+        )
+    accept_rate_mask = (1.0 - 0.5 * distance).clamp_(0.0, 1.0) * valid_mask
+    return correct_mask, accept_rate_mask, valid_mask
 
+
+def _log_eagle3_step_metrics(
+    *,
+    step_idx: int,
+    correct_mask: torch.Tensor,
+    accept_rate_mask: torch.Tensor,
+    valid_mask: torch.Tensor,
+) -> None:
     correct = correct_mask.to(torch.float32).sum()
     valid_count = valid_mask.to(torch.float32).sum()
     accept_sum = accept_rate_mask.sum()
@@ -131,7 +149,6 @@ def _log_eagle3_step_metrics(
         reduction="dp_sum",
         tag="train",
     )
-    return correct_mask, accept_rate_mask, valid_mask
 
 
 @torch.no_grad()
@@ -351,6 +368,23 @@ class FusedLogSoftmaxLoss(torch.autograd.Function):
         return logits_flat.view(B, T, V), None, None, None
 
 
+def _compute_eagle3_step(
+    compute_logits: Callable[[torch.Tensor], torch.Tensor],
+    hidden_states: torch.Tensor,
+    target_probs: torch.Tensor,
+    position_mask: torch.Tensor,
+    normalizer: float,
+) -> Eagle3StepResult:
+    logits = compute_logits(hidden_states)
+    loss = FusedLogSoftmaxLoss.apply(logits, target_probs, position_mask, normalizer)
+    correct_mask, accept_rate_mask, valid_mask = _compute_eagle3_step_masks(
+        draft_logits=logits,
+        target_probs=target_probs,
+        position_mask=position_mask,
+    )
+    return loss, correct_mask, accept_rate_mask, valid_mask
+
+
 def compute_eagle3_loss(
     *,
     model,
@@ -407,32 +441,40 @@ def compute_eagle3_loss(
             :,
         ].contiguous()
         position_mask_step = position_masks[step_idx]
-        output = model(
+
+        def process_logits(compute_logits, step_hidden_states):
+            # Keep the KV-cache update outside the recomputed region.
+            return checkpoint(
+                _compute_eagle3_step,
+                compute_logits,
+                step_hidden_states,
+                target_step_probs,
+                position_mask_step,
+                loss_normalizers[step_idx],
+                use_reentrant=False,
+                preserve_rng_state=False,
+            )
+
+        hidden_states, step_result = model(
             hidden_states=hidden_states,
             input_ids=current_input_ids,
             attention_mask=attention_mask,
             position_ids=base_position_ids,
             past_key_values=past_key_values,
             use_cache=True,
-            return_logits=True,
             rope_cache_step_offset=True,
+            logits_processor=process_logits,
         )
-        hidden_states = output.hidden_states
-        correct_mask, accept_rate_mask, valid_mask = _log_eagle3_step_metrics(
+        step_loss, correct_mask, accept_rate_mask, valid_mask = step_result
+        _log_eagle3_step_metrics(
             step_idx=step_idx,
-            draft_logits=output.draft_logits,
-            target_probs=target_step_probs,
-            position_mask=position_mask_step,
+            correct_mask=correct_mask,
+            accept_rate_mask=accept_rate_mask,
+            valid_mask=valid_mask,
         )
         correct_masks.append(correct_mask)
         accept_rate_masks.append(accept_rate_mask)
         valid_masks.append(valid_mask)
-        step_loss = FusedLogSoftmaxLoss.apply(
-            output.draft_logits,
-            target_step_probs,
-            position_mask_step,
-            loss_normalizers[step_idx],
-        )
         add_metric(
             f"ploss_{step_idx}",
             step_loss.detach(),
